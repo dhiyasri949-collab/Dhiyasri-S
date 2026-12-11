@@ -1,0 +1,234 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global hardened primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    // UserProfile validation blueprint
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid',
+          'displayName',
+          'email',
+          'currency',
+          'monthlyBudget',
+          'budgetAlertThreshold',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'currency',
+          'monthlyBudget',
+          'budgetAlertThreshold',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && data.uid.size() >= 1
+        && data.uid.size() <= 128
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 80
+        && data.email is string
+        && data.email.size() <= 160
+        && data.currency is string
+        && data.currency.size() <= 10
+        && data.currency in ['INR', 'USD', 'EUR', 'GBP']
+        && data.monthlyBudget is number
+        && data.monthlyBudget >= 0
+        && data.monthlyBudget <= 100000000
+        && data.budgetAlertThreshold is number
+        && data.budgetAlertThreshold >= 50
+        && data.budgetAlertThreshold <= 100
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExpenseCategory(category) {
+      return category in [
+        'Food',
+        'Travel',
+        'Shopping',
+        'Education',
+        'Bills',
+        'Entertainment',
+        'Health',
+        'Other'
+      ];
+    }
+
+    function isValidIncomeCategory(category) {
+      return category in [
+        'Salary',
+        'Freelance',
+        'Business',
+        'Investments',
+        'Gift',
+        'Other'
+      ];
+    }
+
+    // Transaction validation blueprint
+    function isValidTransaction(data) {
+      return data.keys().hasAll([
+          'userId',
+          'type',
+          'amount',
+          'date',
+          'category',
+          'paymentMethod',
+          'source',
+          'description',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'type',
+          'amount',
+          'date',
+          'category',
+          'paymentMethod',
+          'source',
+          'description',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId is string
+        && data.userId.size() >= 1
+        && data.userId.size() <= 128
+        && data.userId == request.auth.uid
+        && data.type is string
+        && data.type.size() <= 20
+        && data.type in ['expense', 'income']
+        && data.amount is number
+        && data.amount > 0
+        && data.amount <= 100000000
+        && data.date is string
+        && data.date.size() == 10
+        && data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.category is string
+        && data.category.size() >= 1
+        && data.category.size() <= 40
+        && (
+          (data.type == 'expense' && isValidExpenseCategory(data.category))
+          || (data.type == 'income' && isValidIncomeCategory(data.category))
+        )
+        && data.paymentMethod is string
+        && data.paymentMethod.size() >= 1
+        && data.paymentMethod.size() <= 40
+        && data.paymentMethod in [
+          'UPI',
+          'Cash',
+          'Debit Card',
+          'Credit Card',
+          'Net Banking',
+          'Wallet',
+          'Bank Transfer',
+          'Cheque',
+          'Other'
+        ]
+        && data.source is string
+        && data.source.size() <= 100
+        && data.description is string
+        && data.description.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // User profile & settings (PII strictly isolated to owner)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'currency',
+          'monthlyBudget',
+          'budgetAlertThreshold',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+
+    // Transactions collection (expenses and income)
+    match /transactions/{transactionId} {
+      allow get: if isValidId(transactionId)
+        && isSignedIn()
+        && existing().userId == request.auth.uid;
+      allow list: if isSignedIn()
+        && existing().userId == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(transactionId)
+        && isValidTransaction(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(transactionId)
+        && existing().userId == request.auth.uid
+        && isValidTransaction(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'type',
+          'amount',
+          'date',
+          'category',
+          'paymentMethod',
+          'source',
+          'description',
+          'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser()
+        && isValidId(transactionId)
+        && existing().userId == request.auth.uid;
+    }
+  }
+}
